@@ -1,7 +1,62 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI, Type } from "@google/genai";
 
-const MODEL_NAME = "gemini-2.5-flash";
+export const maxDuration = 60;
+
+const MODEL_FALLBACKS = [
+  "gemini-2.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+];
+
+function isRetryableModelError(err) {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || "").toLowerCase();
+  if (status === 401 || status === 403 || msg.includes("api key") || msg.includes("api_key_invalid")) {
+    return false;
+  }
+  return (
+    status === 503 ||
+    status === 500 ||
+    status === 429 ||
+    status === 404 ||
+    msg.includes("unavailable") ||
+    msg.includes("high demand") ||
+    msg.includes("overloaded") ||
+    msg.includes("quota") ||
+    msg.includes("fetch failed")
+  );
+}
+
+async function generateWithFallback(ai, sentence) {
+  let lastError;
+  for (const model of MODEL_FALLBACKS) {
+    try {
+      const config = {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        temperature: 0.2,
+        responseMimeType: "application/json",
+        responseSchema: analysisResponseSchema,
+      };
+      if (model === "gemini-2.5-flash") {
+        config.thinkingConfig = { thinkingBudget: 0 };
+      }
+
+      return await ai.models.generateContent({
+        model,
+        contents: `Analiza la entonación, el ritmo, las palabras de contenido/función y la transcripción en IPA de la siguiente oración en inglés:\n\n"${sentence}"`,
+        config,
+      });
+    } catch (err) {
+      lastError = err;
+      console.warn(`Fallo en modelo ${model}:`, err?.status || err?.message);
+      if (!isRetryableModelError(err)) {
+        throw err;
+      }
+    }
+  }
+  throw lastError;
+}
 
 const analysisResponseSchema = {
   type: Type.OBJECT,
@@ -326,16 +381,7 @@ export async function POST(request) {
 
     const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
 
-    const response = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: `Analiza la entonación, el ritmo, las palabras de contenido/función y la transcripción en IPA de la siguiente oración en inglés:\n\n"${sentence}"`,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        temperature: 0.2,
-        responseMimeType: "application/json",
-        responseSchema: analysisResponseSchema,
-      },
-    });
+    const response = await generateWithFallback(ai, sentence);
 
     const rawText = response?.text;
     if (!rawText) {
@@ -379,19 +425,25 @@ export async function POST(request) {
 
     const status = err?.status || err?.statusCode || 500;
     const msg = String(err?.message || "");
+    const lowerMsg = msg.toLowerCase();
 
-    if (status === 401 || status === 403 || msg.toLowerCase().includes("api key")) {
+    if (
+      status === 401 ||
+      status === 403 ||
+      lowerMsg.includes("api key") ||
+      lowerMsg.includes("api_key_invalid")
+    ) {
       return NextResponse.json(
         {
           error:
-            "La clave GEMINI_API_KEY fue rechazada o no es válida. Verifica tu configuración en .env.local.",
+            "La clave GEMINI_API_KEY fue rechazada o no es válida. Verifica tu configuración en las variables de entorno.",
           code: "INVALID_API_KEY",
         },
         { status: 401 }
       );
     }
 
-    if (status === 429 || msg.toLowerCase().includes("quota")) {
+    if (status === 429 || lowerMsg.includes("quota") || lowerMsg.includes("resource_exhausted")) {
       return NextResponse.json(
         {
           error:
@@ -399,6 +451,22 @@ export async function POST(request) {
           code: "RATE_LIMIT",
         },
         { status: 429 }
+      );
+    }
+
+    if (
+      status === 503 ||
+      lowerMsg.includes("unavailable") ||
+      lowerMsg.includes("high demand") ||
+      lowerMsg.includes("overloaded")
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "Los servidores de Gemini tienen alta demanda temporalmente. Intenta nuevamente en unos segundos.",
+          code: "MODEL_OVERLOADED",
+        },
+        { status: 503 }
       );
     }
 
