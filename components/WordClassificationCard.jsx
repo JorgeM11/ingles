@@ -108,7 +108,7 @@ export default function WordClassificationCard({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-lg font-bold text-slate-900">
+                      <span className="text-lg font-normal text-slate-700">
                         {item.word}
                       </span>
                       {item.ipa && (

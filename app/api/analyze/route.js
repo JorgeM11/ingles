@@ -11,11 +11,14 @@ const MODEL_FALLBACKS = [
 
 function isRetryableModelError(err) {
   const status = err?.status || err?.statusCode;
+  const name = err?.name || "";
   const msg = String(err?.message || "").toLowerCase();
   if (status === 401 || status === 403 || msg.includes("api key") || msg.includes("api_key_invalid")) {
     return false;
   }
   return (
+    name === "AbortError" ||
+    name === "TimeoutError" ||
     status === 503 ||
     status === 500 ||
     status === 429 ||
@@ -24,6 +27,8 @@ function isRetryableModelError(err) {
     msg.includes("high demand") ||
     msg.includes("overloaded") ||
     msg.includes("quota") ||
+    msg.includes("aborted") ||
+    msg.includes("timeout") ||
     msg.includes("fetch failed")
   );
 }
@@ -35,6 +40,7 @@ async function generateWithFallback(ai, sentence) {
       const config = {
         systemInstruction: SYSTEM_INSTRUCTION,
         temperature: 0.2,
+        abortSignal: AbortSignal.timeout(14000),
         responseMimeType: "application/json",
         responseSchema: analysisResponseSchema,
       };
@@ -240,6 +246,7 @@ const SYSTEM_INSTRUCTION = [
   "   - NO separes las palabras en múltiples puntos del gráfico. Cada elemento de pitchChartData debe corresponder a UNA PALABRA completa de la oración en orden exacto de izquierda a derecha.",
   "   - Incluye ipa de cada palabra en su realización contextual.",
   "   - Dentro de cada palabra, usa segments para dividir internamente la palabra e indicar qué sílaba suena fuerte (isStressed: true, en MAYÚSCULAS) y qué parte suena débil (isStressed: false, en minúsculas):",
+  "   - REGLA ESTRICTA DE NEGRITAS/ACENTO: SOLO las palabras de contenido (contentWords) pueden tener un segmento con isStressed: true (en MAYÚSCULAS). Las palabras de función (functionWords) SIEMPRE deben llevar isStressed: false en todos sus segmentos y escribirse en minúsculas (salvo 'I'), INCLUSO si suben de tono (pitchLevel alto) al final de una pregunta de Sí/No (ej. en 'Are you coming with us?', 'us?' sube a pitchLevel 9 pero mantiene isStressed: false y texto 'us?').",
   '     * Ejemplo: "Somebody" -> [{"text": "SOME", "isStressed": true}, {"text": "body", "isStressed": false}]',
   '     * Ejemplo: "shouldn\'t\'ve" -> [{"text": "SHOULD", "isStressed": true}, {"text": "n\'t\'ve", "isStressed": false}]',
   '     * Ejemplo: "important" -> [{"text": "im", "isStressed": false}, {"text": "POR", "isStressed": true}, {"text": "tant", "isStressed": false}]',
@@ -260,7 +267,16 @@ const SYSTEM_INSTRUCTION = [
   '   - Pon etiquetas breves y útiles SOLO en los puntos clave (3 a 4 anotaciones por oración), por ejemplo: "Acento inicial", "Acento secundario", "Foco principal", "Caída final" o "Subida final", y null en las demás palabras.',
 ].join("\n");
 
-function sanitizeSegments(segments, fallbackWord) {
+function normalizeToken(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, "");
+}
+
+function sanitizeSegments(segments, fallbackWord, forceUnstressed = false) {
+  if (forceUnstressed) {
+    return [{ text: fallbackWord, isStressed: false }];
+  }
   if (!Array.isArray(segments) || segments.length === 0) {
     return [{ text: fallbackWord, isStressed: false }];
   }
@@ -283,26 +299,37 @@ function sanitizeAnalysis(raw, originalSentence) {
     return Math.min(10, Math.max(1, Math.round(num)));
   };
 
+  const contentWords = Array.isArray(raw?.contentWords)
+    ? raw.contentWords.map((item) => ({
+        word: String(item?.word ?? "").trim(),
+        ipa: String(item?.ipa ?? "").trim(),
+        pos: String(item?.pos ?? "Palabra de contenido").trim(),
+        roleExplanation: String(item?.roleExplanation ?? "").trim(),
+      }))
+    : [];
+
+  const functionWords = Array.isArray(raw?.functionWords)
+    ? raw.functionWords.map((item) => ({
+        word: String(item?.word ?? "").trim(),
+        ipa: String(item?.ipa ?? "").trim(),
+        pos: String(item?.pos ?? "Palabra de función").trim(),
+        reductionNote: String(item?.reductionNote ?? "").trim(),
+      }))
+    : [];
+
+  const contentTokenSet = new Set(
+    contentWords.map((w) => normalizeToken(w.word)).filter(Boolean)
+  );
+  const functionTokenSet = new Set(
+    functionWords.map((w) => normalizeToken(w.word)).filter(Boolean)
+  );
+
   return {
     sentence: originalSentence,
     sentenceIpa:
       typeof raw?.sentenceIpa === "string" ? raw.sentenceIpa.trim() : "",
-    contentWords: Array.isArray(raw?.contentWords)
-      ? raw.contentWords.map((item) => ({
-          word: String(item?.word ?? "").trim(),
-          ipa: String(item?.ipa ?? "").trim(),
-          pos: String(item?.pos ?? "Palabra de contenido").trim(),
-          roleExplanation: String(item?.roleExplanation ?? "").trim(),
-        }))
-      : [],
-    functionWords: Array.isArray(raw?.functionWords)
-      ? raw.functionWords.map((item) => ({
-          word: String(item?.word ?? "").trim(),
-          ipa: String(item?.ipa ?? "").trim(),
-          pos: String(item?.pos ?? "Palabra de función").trim(),
-          reductionNote: String(item?.reductionNote ?? "").trim(),
-        }))
-      : [],
+    contentWords,
+    functionWords,
     intonationBreakdown: Array.isArray(raw?.intonationBreakdown)
       ? raw.intonationBreakdown.map((step) => ({
           stepTitle: String(step?.stepTitle ?? "").trim(),
@@ -315,10 +342,20 @@ function sanitizeAnalysis(raw, originalSentence) {
           .filter((pt) => typeof pt?.word === "string" && pt.word.trim())
           .map((pt) => {
             const word = pt.word.trim();
+            const token = normalizeToken(word);
+            const isOnlyFunctionWord =
+              Boolean(token) &&
+              functionTokenSet.has(token) &&
+              !contentTokenSet.has(token);
+
             return {
               word,
               ipa: String(pt?.ipa ?? "").trim(),
-              segments: sanitizeSegments(pt.segments, word),
+              segments: sanitizeSegments(
+                pt.segments,
+                word,
+                isOnlyFunctionWord
+              ),
               pitchLevel: clampPitch(pt.pitchLevel),
               annotation:
                 typeof pt.annotation === "string" && pt.annotation.trim()
@@ -456,9 +493,13 @@ export async function POST(request) {
 
     if (
       status === 503 ||
+      err?.name === "AbortError" ||
+      err?.name === "TimeoutError" ||
       lowerMsg.includes("unavailable") ||
       lowerMsg.includes("high demand") ||
-      lowerMsg.includes("overloaded")
+      lowerMsg.includes("overloaded") ||
+      lowerMsg.includes("aborted") ||
+      lowerMsg.includes("timeout")
     ) {
       return NextResponse.json(
         {
