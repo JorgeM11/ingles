@@ -187,17 +187,28 @@ export default function IntonationLabClient() {
         {error && (
           <div
             role="alert"
-            className="flex items-start gap-3 rounded-2xl border-2 border-red-200 bg-red-50 p-4 text-red-900 sm:p-5"
+            className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border-2 border-red-200 bg-red-50 p-4 text-red-900 sm:p-5"
           >
-            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
-            <div className="flex-1">
-              <h3 className="text-sm font-extrabold tracking-wide text-red-800 uppercase">
-                No se pudo analizar la oración
-              </h3>
-              <p className="mt-1 text-sm font-medium text-red-800 sm:text-base">
-                {error}
-              </p>
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+              <div className="flex-1">
+                <h3 className="text-sm font-extrabold tracking-wide text-red-800 uppercase">
+                  No se pudo analizar la oración
+                </h3>
+                <p className="mt-1 text-sm font-medium text-red-800 sm:text-base">
+                  {error}
+                </p>
+              </div>
             </div>
+            {sentence.trim() && !isLoading && (
+              <button
+                type="button"
+                onClick={() => analyzeSentence(sentence)}
+                className="cursor-pointer rounded-xl border border-red-300 bg-white px-3.5 py-2 text-xs font-bold text-red-800 transition hover:bg-red-100"
+              >
+                Reintentar
+              </button>
+            )}
           </div>
         )}
 

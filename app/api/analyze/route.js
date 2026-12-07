@@ -3,11 +3,17 @@ import { GoogleGenAI, Type } from "@google/genai";
 
 export const maxDuration = 60;
 
-const MODEL_FALLBACKS = [
-  "gemini-2.5-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
+const PRIMARY_MODEL = "gemini-2.5-flash";
+
+const MODEL_ATTEMPTS = [
+  { model: PRIMARY_MODEL, timeoutMs: 14000 },
+  { model: PRIMARY_MODEL, timeoutMs: 14000, delayBeforeMs: 500 },
+  { model: "gemini-3.5-flash", timeoutMs: 10000 },
+  { model: "gemini-3.5-flash-lite", timeoutMs: 10000 },
+  { model: "gemini-3.8-flash", timeoutMs: 10000 },
 ];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function isRetryableModelError(err) {
   const status = err?.status || err?.statusCode;
@@ -35,27 +41,34 @@ function isRetryableModelError(err) {
 
 async function generateWithFallback(ai, sentence) {
   let lastError;
-  for (const model of MODEL_FALLBACKS) {
+  for (const attempt of MODEL_ATTEMPTS) {
+    if (attempt.delayBeforeMs) {
+      await sleep(attempt.delayBeforeMs);
+    }
     try {
       const config = {
         systemInstruction: SYSTEM_INSTRUCTION,
         temperature: 0.2,
-        abortSignal: AbortSignal.timeout(14000),
+        abortSignal: AbortSignal.timeout(attempt.timeoutMs),
         responseMimeType: "application/json",
         responseSchema: analysisResponseSchema,
       };
-      if (model === "gemini-2.5-flash") {
+      if (attempt.model === PRIMARY_MODEL) {
         config.thinkingConfig = { thinkingBudget: 0 };
       }
 
-      return await ai.models.generateContent({
-        model,
+      const result = await ai.models.generateContent({
+        model: attempt.model,
         contents: `Analiza la entonación, el ritmo, las palabras de contenido/función y la transcripción en IPA de la siguiente oración en inglés:\n\n"${sentence}"`,
         config,
       });
+      return { response: result, modelUsed: attempt.model };
     } catch (err) {
       lastError = err;
-      console.warn(`Fallo en modelo ${model}:`, err?.status || err?.message);
+      console.warn(
+        `Fallo en modelo ${attempt.model}:`,
+        err?.status || err?.name || err?.message
+      );
       if (!isRetryableModelError(err)) {
         throw err;
       }
@@ -418,7 +431,8 @@ export async function POST(request) {
 
     const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
 
-    const response = await generateWithFallback(ai, sentence);
+    const { response, modelUsed } = await generateWithFallback(ai, sentence);
+    console.info(`Análisis completado usando modelo: ${modelUsed}`);
 
     const rawText = response?.text;
     if (!rawText) {
