@@ -11,7 +11,7 @@ import {
   ReferenceLine,
   LabelList,
 } from "recharts";
-import { Activity } from "lucide-react";
+import { Activity, Sparkles } from "lucide-react";
 
 function getPitchBandLabel(level) {
   if (level >= 7) return "Alto";
@@ -58,14 +58,23 @@ function WordWithHighlight({ segments, word }) {
 function CustomTooltip({ active, payload }) {
   if (!active || !payload || !payload.length) return null;
   const point = payload[0].payload;
+  const displaySegments =
+    Array.isArray(point.wordSegments) && point.wordSegments.length > 0
+      ? point.wordSegments
+      : point.segments;
   const stressed = hasStressedSegment(point.segments);
 
   return (
     <div className="rounded-xl border border-slate-200 bg-white/95 px-4 py-3 shadow-lg backdrop-blur-sm">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-lg">
-          <WordWithHighlight segments={point.segments} word={point.word} />
+          <WordWithHighlight segments={displaySegments} word={point.word} />
         </span>
+        {point.isSubPoint && point.label && (
+          <span className="rounded-md bg-blue-50 px-2 py-0.5 font-mono text-xs font-bold text-blue-800">
+            {point.label}
+          </span>
+        )}
         {point.ipa && (
           <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800">
             {point.ipa}
@@ -78,7 +87,7 @@ function CustomTooltip({ active, payload }) {
               : "bg-slate-100 text-slate-600"
           }`}
         >
-          {stressed ? "Palabra acentuada" : "Palabra átona"}
+          {stressed ? "Sílaba / palabra acentuada" : "Átona"}
         </span>
       </div>
       <p className="mt-1.5 text-sm font-medium text-slate-700">
@@ -138,6 +147,11 @@ export default function PitchContourChart({ analysis }) {
     idx,
   }));
 
+  const wordHighlights =
+    Array.isArray(analysis?.wordHighlights) && analysis.wordHighlights.length > 0
+      ? analysis.wordHighlights
+      : chartData;
+
   function renderXAxisTick({ x, y, payload }) {
     const item = chartData[payload?.value];
     if (!item) return null;
@@ -145,7 +159,7 @@ export default function PitchContourChart({ analysis }) {
     const segments =
       Array.isArray(item.segments) && item.segments.length > 0
         ? item.segments
-        : [{ text: item.word, isStressed: false }];
+        : [{ text: item.label || item.word, isStressed: false }];
 
     return (
       <g transform={`translate(${x},${y})`}>
@@ -186,9 +200,9 @@ export default function PitchContourChart({ analysis }) {
         <span className="mr-1 text-xs font-bold tracking-wide text-slate-500 uppercase">
           Acento por palabra:
         </span>
-        {chartData.map((pt) => (
+        {wordHighlights.map((pt, idx) => (
           <span
-            key={pt.idx}
+            key={`${pt.word}-${idx}`}
             className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-sm shadow-2xs"
           >
             <WordWithHighlight segments={pt.segments} word={pt.word} />
@@ -270,7 +284,7 @@ export default function PitchContourChart({ analysis }) {
         <div className="flex flex-wrap items-center gap-4">
           <span className="inline-flex items-center gap-1.5 font-semibold text-blue-700">
             <span className="h-3 w-3 rounded-sm bg-blue-600" />
-            Resaltado en azul / MAYÚSCULAS = Sílaba que suena fuerte dentro de la palabra
+            Resaltado en azul / MAYÚSCULAS = Sílaba que suena fuerte
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
             <span className="h-3 w-3 rounded-sm border border-slate-300 bg-white" />
@@ -281,6 +295,18 @@ export default function PitchContourChart({ analysis }) {
           Escala: 1-3 Bajo · 4-6 Medio · 7-10 Alto
         </span>
       </div>
+
+      {/* Explicación breve estilo Gemini */}
+      {analysis?.explanation && (
+        <div className="mt-4 flex items-start gap-3 rounded-xl border border-blue-100 bg-blue-50/70 p-4">
+          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
+            <Sparkles className="h-4 w-4" />
+          </span>
+          <p className="text-sm leading-relaxed font-medium text-slate-800 sm:text-base">
+            {analysis.explanation}
+          </p>
+        </div>
+      )}
     </section>
   );
 }

@@ -3,8 +3,6 @@
 import { useRef, useState } from "react";
 import { AudioWaveform, AlertCircle, ClipboardPaste, X } from "lucide-react";
 import PitchContourChart from "./PitchContourChart";
-import WordClassificationCard from "./WordClassificationCard";
-import IntonationBreakdownCard from "./IntonationBreakdownCard";
 import LoadingSkeleton from "./LoadingSkeleton";
 
 export default function IntonationLabClient() {
@@ -13,9 +11,20 @@ export default function IntonationLabClient() {
   const [analysis, setAnalysis] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
-  const [isInputFocused, setIsInputFocused] = useState(false);
 
   const inputRef = useRef(null);
+  const lastPasteAtRef = useRef(0);
+
+  async function fetchAnalysis(trimmed) {
+    const response = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sentence: trimmed }),
+    });
+
+    const payload = await response.json().catch(() => ({}));
+    return { response, payload };
+  }
 
   async function analyzeSentence(rawText) {
     const trimmed = rawText.trim();
@@ -33,22 +42,30 @@ export default function IntonationLabClient() {
     setActiveQuery(trimmed);
 
     try {
-      const response = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sentence: trimmed }),
-      });
+      let attemptResult;
+      try {
+        attemptResult = await fetchAnalysis(trimmed);
+        if (
+          !attemptResult.response.ok &&
+          (attemptResult.response.status >= 500 ||
+            attemptResult.response.status === 429)
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          attemptResult = await fetchAnalysis(trimmed);
+        }
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        attemptResult = await fetchAnalysis(trimmed);
+      }
 
-      const payload = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
+      if (!attemptResult.response.ok) {
         throw new Error(
-          payload?.error ||
+          attemptResult.payload?.error ||
             "No se pudo completar el análisis. Intenta nuevamente."
         );
       }
 
-      setAnalysis(payload);
+      setAnalysis(attemptResult.payload);
     } catch (err) {
       setError(
         err?.message ||
@@ -64,7 +81,11 @@ export default function IntonationLabClient() {
     analyzeSentence(sentence);
   }
 
-  async function handlePasteClick() {
+  async function handlePasteClick(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    lastPasteAtRef.current = Date.now();
+
     try {
       if (!navigator?.clipboard?.readText) {
         setError(
@@ -73,11 +94,12 @@ export default function IntonationLabClient() {
         return;
       }
       const clipboardText = await navigator.clipboard.readText();
-      const normalized = clipboardText.replace(/\r?\n/g, " ").trim();
+      const normalized = clipboardText.replace(/[\r\n]+/g, " ").trim();
       if (!normalized) {
         setError("El portapapeles está vacío o no contiene texto.");
         return;
       }
+      lastPasteAtRef.current = Date.now();
       setError("");
       setSentence(normalized);
       inputRef.current?.focus();
@@ -108,42 +130,46 @@ export default function IntonationLabClient() {
           aria-label="Buscador de oración en inglés"
           className="rounded-2xl border-2 border-slate-200 bg-white p-5 shadow-sm sm:p-7"
         >
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <label
-              htmlFor="sentence-input"
-              className="block text-sm font-bold tracking-wide text-slate-700 uppercase"
-            >
-              Oración en inglés
-            </label>
+          <form onSubmit={handleSubmit} className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="sentence-input"
+                className="block text-sm font-bold tracking-wide text-slate-700 uppercase"
+              >
+                Oración en inglés
+              </label>
+
+              <button
+                type="button"
+                disabled={isLoading}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handlePasteClick}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50/70 px-3 py-1 text-xs font-bold text-blue-700 transition hover:border-blue-400 hover:bg-blue-100 focus:ring-2 focus:ring-blue-300 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                title="Pegar texto del portapapeles en el buscador sin analizar todavía"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5" />
+                <span>Pegar</span>
+              </button>
+            </div>
 
             <div className="flex flex-col gap-3 sm:flex-row">
-              <div
-                className="relative flex-1"
-                onBlur={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget)) {
-                    setIsInputFocused(false);
-                  }
-                }}
-              >
-                {isInputFocused && !isLoading && (
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={handlePasteClick}
-                    className="absolute -top-3.5 right-3 z-10 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-blue-200 bg-white px-3 py-1 text-xs font-bold text-blue-700 shadow-md transition hover:border-blue-400 hover:bg-blue-50 focus:ring-2 focus:ring-blue-300 focus:outline-none"
-                    title="Reemplazar el texto actual con lo que tienes en el portapapeles"
-                  >
-                    <ClipboardPaste className="h-3.5 w-3.5" />
-                    <span>Pegar</span>
-                  </button>
-                )}
-
+              <div className="relative flex-1">
                 <input
                   ref={inputRef}
                   id="sentence-input"
                   type="text"
                   value={sentence}
-                  onFocus={() => setIsInputFocused(true)}
+                  onPaste={() => {
+                    lastPasteAtRef.current = Date.now();
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      Date.now() - lastPasteAtRef.current < 300
+                    ) {
+                      e.preventDefault();
+                    }
+                  }}
                   onChange={(e) => {
                     setSentence(e.target.value);
                     if (error) setError("");
@@ -216,19 +242,7 @@ export default function IntonationLabClient() {
         {isLoading ? (
           <LoadingSkeleton sentence={activeQuery} />
         ) : analysis ? (
-          <div className="space-y-6">
-            {/* Tarjeta 1: Gráfico de Contorno */}
-            <PitchContourChart analysis={analysis} />
-
-            {/* Tarjeta 2: Palabras de Contenido vs. Función */}
-            <WordClassificationCard
-              contentWords={analysis.contentWords}
-              functionWords={analysis.functionWords}
-            />
-
-            {/* Tarjeta 3: Guía Paso a Paso */}
-            <IntonationBreakdownCard steps={analysis.intonationBreakdown} />
-          </div>
+          <PitchContourChart analysis={analysis} />
         ) : (
           <section className="rounded-2xl border-2 border-dashed border-slate-300 bg-white/70 p-8 text-center sm:p-12">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-100 text-blue-700">
@@ -244,7 +258,7 @@ export default function IntonationLabClient() {
               <span className="font-semibold text-slate-800">
                 Analizar Entonación
               </span>{" "}
-              para ver el contorno por palabras, las sílabas fuertes, el análisis gramatical y la guía paso a paso.
+              para ver el contorno de entonación, las sílabas fuertes y la explicación estilo Gemini.
             </p>
           </section>
         )}

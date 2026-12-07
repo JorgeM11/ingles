@@ -4,22 +4,124 @@ import { GoogleGenAI, Type } from "@google/genai";
 export const maxDuration = 60;
 
 const PRIMARY_MODEL = "gemini-2.5-flash";
-
-const MODEL_ATTEMPTS = [
-  { model: PRIMARY_MODEL, timeoutMs: 14000 },
-  { model: PRIMARY_MODEL, timeoutMs: 14000, delayBeforeMs: 500 },
-  { model: "gemini-3.5-flash", timeoutMs: 10000 },
-  { model: "gemini-3.5-flash-lite", timeoutMs: 10000 },
-  { model: "gemini-3.8-flash", timeoutMs: 10000 },
-];
+const HEDGE_MODEL = "gemini-3.5-flash-lite";
+const BACKUP_MODELS = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const analysisResponseSchema = {
+  type: Type.OBJECT,
+  description:
+    "Análisis natural de entonación en inglés estilo Gemini con contorno por palabras y subpuntos en palabras con movimiento tonal.",
+  properties: {
+    explanation: {
+      type: Type.STRING,
+      description:
+        "Explicación directa, natural y clara en español (2 a 4 oraciones), igual a la que daría Gemini en chat/web, indicando cómo fluye la entonación y qué hace exactamente la última palabra (subida, bajada, o subida y bajada).",
+    },
+    words: {
+      type: Type.ARRAY,
+      description:
+        "Lista ordenada de TODAS las palabras de la oración de izquierda a derecha, sin omitir ninguna.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          word: {
+            type: Type.STRING,
+            description:
+              "La palabra completa exacta tal como aparece en la oración (incluyendo su puntuación).",
+          },
+          ipa: {
+            type: Type.STRING,
+            description:
+              'Transcripción IPA contextual de la palabra, ej. "/təˈmɔːroʊ/", "/tə/".',
+          },
+          segments: {
+            type: Type.ARRAY,
+            description:
+              'Segmentos que concatenados forman exactamente la palabra completa. Usa MAYÚSCULAS e isStressed: true solo en la sílaba fuerte de palabras acentuadas; las palabras de función átonas llevan todo en minúsculas (salvo "I") e isStressed: false.',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                text: { type: Type.STRING },
+                isStressed: { type: Type.BOOLEAN },
+              },
+              required: ["text", "isStressed"],
+            },
+          },
+          pitchPoints: {
+            type: Type.ARRAY,
+            description:
+              "1 punto si la palabra mantiene un tono estable, o 2 a 3 puntos si la palabra (especialmente la última palabra) tiene subida y bajada, bajada y subida o cambio tonal entre sílabas.",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: {
+                  type: Type.STRING,
+                  description:
+                    'Etiqueta en el eje X: la palabra completa si hay 1 punto, o la sílaba/fase si hay varios puntos (ej. "to-", "-MOR-", "-row.", o "home (↗)", "home (↘)").',
+                },
+                pitchLevel: {
+                  type: Type.INTEGER,
+                  minimum: 1,
+                  maximum: 10,
+                  description:
+                    "Nivel de tono (1-3 Bajo, 4-6 Medio, 7-10 Alto).",
+                },
+                isStressed: {
+                  type: Type.BOOLEAN,
+                  description:
+                    "true si este punto corresponde a la sílaba fuerte de una palabra acentuada; false si es sílaba átona o palabra de función.",
+                },
+                annotation: {
+                  type: Type.STRING,
+                  nullable: true,
+                  description:
+                    'Etiqueta breve en español SOLO en puntos clave (ej. "Subida", "Foco principal", "Bajada final", "Subida final"), o null en los demás.',
+                },
+              },
+              required: ["label", "pitchLevel", "isStressed", "annotation"],
+            },
+          },
+        },
+        required: ["word", "ipa", "segments", "pitchPoints"],
+      },
+    },
+  },
+  required: ["explanation", "words"],
+};
+
+const SYSTEM_INSTRUCTION = [
+  "Eres Gemini actuando como experto en fonética, prosodia y entonación natural del inglés americano/estándar para estudiantes hispanohablantes.",
+  "Guíate directamente de tu criterio natural como en Gemini web/chat, sin forzar reglas rígidas artificiales.",
+  "",
+  "Instrucciones:",
+  "1. explanation:",
+  "   - Explica en español claro y directo (2 a 4 oraciones), tal como responderías en Gemini chat/web: cuál es el patrón general de la oración, dónde cae el foco principal y qué hace exactamente la voz en la última palabra (si sube, baja, o sube y luego baja).",
+  "   - Si mencionas sonidos, puedes usar IPA (/.../) de forma natural y clara.",
+  "2. words (TODAS las palabras de la oración en orden exacto, sin omitir ninguna):",
+  "   - word: palabra exacta con su puntuación.",
+  "   - ipa: transcripción IPA en contexto.",
+  "   - segments: divide la palabra completa para destacar su sílaba fuerte (isStressed: true en MAYÚSCULAS) solo si es una palabra de contenido/acentuada; las palabras de función átonas (artículos, preposiciones, auxiliares, pronombres átonos como 'you', 'to', 'the', 'is', 'are', 'us') llevan isStressed: false y minúsculas (salvo 'I'), incluso si suben de tono al final.",
+  "   - NUNCA agregues guiones extra dentro de segments: al concatenar los text de segments debe reconstruirse exactamente word (ej. para 'tomorrow.' usa [{'text':'to','isStressed':false},{'text':'MOR','isStressed':true},{'text':'row.','isStressed':false}]).",
+  "3. pitchPoints (escala 1-10: 1-3 Bajo, 4-6 Medio, 7-10 Alto):",
+  "   - Para palabras con un solo nivel tonal, usa 1 único punto con label igual a word.",
+  "   - ÚLTIMA PALABRA Y MOVIMIENTO INTERNO: si en tu explicación la última palabra tiene subida y bajada (ej. sube en la sílaba tónica y cae al final, como 'to-MOR-row' -> 'to-' 4, '-MOR-' 8, '-row.' 2; o en palabra aguda/monosílaba como 'tonight'/'home', usa 'to-' 3, '-NIGHT (↗)' 6, '-night (↘)' 2 o 'home (↗)' 8, 'home (↘)' 2), bajada y subida, o cambio entre sílabas (ej. pregunta de Sí/No 'party?' donde sube en 'par-' nivel 6 y sigue subiendo a '-ty?' nivel 9), divídela en 2 o 3 pitchPoints para que la curva refleje exactamente ese movimiento.",
+  "   - NO inventes una bajada al final si la entonación natural de la oración sube al terminar (como en preguntas estándar de Sí/No). Y nunca pongas annotation 'Subida' en un punto cuyo pitchLevel sea menor que el punto anterior.",
+  "   - Asegúrate de que explanation y pitchPoints coincidan al 100%.",
+  "   - Pon annotation solo en 2 a 4 puntos clave de la oración y null en los demás.",
+].join("\n");
 
 function isRetryableModelError(err) {
   const status = err?.status || err?.statusCode;
   const name = err?.name || "";
   const msg = String(err?.message || "").toLowerCase();
-  if (status === 401 || status === 403 || msg.includes("api key") || msg.includes("api_key_invalid")) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes("api key") ||
+    msg.includes("api_key_invalid")
+  ) {
     return false;
   }
   return (
@@ -29,276 +131,36 @@ function isRetryableModelError(err) {
     status === 500 ||
     status === 429 ||
     status === 404 ||
+    status === 400 ||
     msg.includes("unavailable") ||
     msg.includes("high demand") ||
     msg.includes("overloaded") ||
     msg.includes("quota") ||
     msg.includes("aborted") ||
     msg.includes("timeout") ||
-    msg.includes("fetch failed")
+    msg.includes("fetch failed") ||
+    msg.includes("empty_or_invalid_json")
   );
 }
 
-async function generateWithFallback(ai, sentence) {
-  let lastError;
-  for (const attempt of MODEL_ATTEMPTS) {
-    if (attempt.delayBeforeMs) {
-      await sleep(attempt.delayBeforeMs);
-    }
-    try {
-      const config = {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        temperature: 0.2,
-        abortSignal: AbortSignal.timeout(attempt.timeoutMs),
-        responseMimeType: "application/json",
-        responseSchema: analysisResponseSchema,
-      };
-      if (attempt.model === PRIMARY_MODEL) {
-        config.thinkingConfig = { thinkingBudget: 0 };
-      }
-
-      const result = await ai.models.generateContent({
-        model: attempt.model,
-        contents: `Analiza la entonación, el ritmo, las palabras de contenido/función y la transcripción en IPA de la siguiente oración en inglés:\n\n"${sentence}"`,
-        config,
-      });
-      return { response: result, modelUsed: attempt.model };
-    } catch (err) {
-      lastError = err;
-      console.warn(
-        `Fallo en modelo ${attempt.model}:`,
-        err?.status || err?.name || err?.message
-      );
-      if (!isRetryableModelError(err)) {
-        throw err;
-      }
-    }
-  }
-  throw lastError;
+function clampPitch(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 5;
+  return Math.min(10, Math.max(1, Math.round(num)));
 }
 
-const analysisResponseSchema = {
-  type: Type.OBJECT,
-  description:
-    "Análisis fonético en IPA, rítmico y de entonación de una oración en inglés para proyección en clase.",
-  properties: {
-    sentence: {
-      type: Type.STRING,
-      description: "La oración original exacta ingresada por el usuario.",
-    },
-    sentenceIpa: {
-      type: Type.STRING,
-      description:
-        'Transcripción fonética completa de la oración en Alfabeto Fonético Internacional (IPA) reflejando habla natural conectada, marcas de acento (ˈ, ˌ) y formas débiles, encerrada entre barras, ej. "/ˈsʌmbədi ɪz ˈɡoʊɪŋ tə ɡɛt ˈhɜːrt/".',
-    },
-    contentWords: {
-      type: Type.ARRAY,
-      description:
-        "Lista de palabras de contenido (sustantivos, verbos principales, adjetivos, adverbios, interrogativos, negativos, pronombres indefinidos con carga semántica) que llevan acento rítmico.",
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          word: {
-            type: Type.STRING,
-            description: "Palabra o contracción en inglés.",
-          },
-          ipa: {
-            type: Type.STRING,
-            description:
-              'Transcripción en IPA estándar con marca de acento, ej. "/ˈsʌmbədi/", "/ˈhɜːrt/".',
-          },
-          pos: {
-            type: Type.STRING,
-            description:
-              'Categoría gramatical en español, ej. "Pronombre indefinido", "Verbo principal", "Adverbio interrogativo".',
-          },
-          roleExplanation: {
-            type: Type.STRING,
-            description:
-              "Explicación breve y clara en español de por qué lleva acento, usando notación IPA (/.../) para describir los sonidos o sílabas tónicas.",
-          },
-        },
-        required: ["word", "ipa", "pos", "roleExplanation"],
-      },
-    },
-    functionWords: {
-      type: Type.ARRAY,
-      description:
-        "Lista de palabras de función (artículos, preposiciones, pronombres personales, verbos auxiliares, partículas) que suelen debilitarse o reducirse.",
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          word: {
-            type: Type.STRING,
-            description: "Palabra de función en inglés.",
-          },
-          ipa: {
-            type: Type.STRING,
-            description:
-              'Transcripción IPA de la forma débil o reducida usada en esta oración, ej. "/tə/", "/ɪz/", "/əv/".',
-          },
-          pos: {
-            type: Type.STRING,
-            description:
-              'Categoría gramatical en español, ej. "Verbo auxiliar", "Preposición", "Pronombre".',
-          },
-          reductionNote: {
-            type: Type.STRING,
-            description:
-              'Explicación usando IPA (forma fuerte vs. forma débil) de cómo se reduce al hablar, ej. "Forma débil /tə/ con schwa en lugar de la forma fuerte /tuː/".',
-          },
-        },
-        required: ["word", "ipa", "pos", "reductionNote"],
-      },
-    },
-    intonationBreakdown: {
-      type: Type.ARRAY,
-      description:
-        "Pasos numerados ordenados cronológicamente de principio a fin explicando las subidas, mesetas, foco nuclear y caída o subida final usando IPA cuando se mencionen sonidos.",
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          stepTitle: {
-            type: Type.STRING,
-            description:
-              'Título corto del paso prosódico, ej. "Inicio con acento inicial", "Foco principal (Nuclear Stress)", "Caída final".',
-          },
-          highlightText: {
-            type: Type.STRING,
-            description:
-              "Fragmento exacto o palabras en inglés a destacar en este paso.",
-          },
-          explanation: {
-            type: Type.STRING,
-            description:
-              "Explicación pedagógica clara en español sobre qué hace la voz (sube, se mantiene, cae) y su realización fonética en IPA (/.../).",
-          },
-        },
-        required: ["stepTitle", "highlightText", "explanation"],
-      },
-    },
-    pitchChartData: {
-      type: Type.ARRAY,
-      description:
-        "Array ordenado PALABRA POR PALABRA de toda la oración (sin dividir una misma palabra en múltiples puntos del eje X) para graficar el contorno de entonación.",
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          word: {
-            type: Type.STRING,
-            description:
-              'La palabra completa tal como aparece en la oración (incluyendo contracciones como "shouldn\'t\'ve" o palabras largas como "Somebody").',
-          },
-          ipa: {
-            type: Type.STRING,
-            description:
-              'Transcripción IPA de esa palabra en el contexto de la oración, ej. "/ˈsʌmbədi/", "/tə/", "/ˈhɜːrt/".',
-          },
-          segments: {
-            type: Type.ARRAY,
-            description:
-              'Segmentos ordenados que al concatenarse forman exactamente la palabra completa, destacando qué sílaba dentro de la palabra suena fuerte. Ej. para "Somebody": [{"text":"SOME","isStressed":true},{"text":"body","isStressed":false}]; para "important": [{"text":"im","isStressed":false},{"text":"POR","isStressed":true},{"text":"tant","isStressed":false}]; para "shouldn\'t\'ve": [{"text":"SHOULD","isStressed":true},{"text":"n\'t\'ve","isStressed":false}]; para "to": [{"text":"to","isStressed":false}].',
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                text: {
-                  type: Type.STRING,
-                  description:
-                    "Fragmento de la palabra. Usa MAYÚSCULAS si isStressed es true y minúsculas si es false (respetando 'I' si es el pronombre átono).",
-                },
-                isStressed: {
-                  type: Type.BOOLEAN,
-                  description:
-                    "true únicamente en la sílaba fuerte/tónica de esa palabra si la palabra lleva acento en la oración; false en sílabas átonas o palabras de función reducidas.",
-                },
-              },
-              required: ["text", "isStressed"],
-            },
-          },
-          pitchLevel: {
-            type: Type.INTEGER,
-            minimum: 1,
-            maximum: 10,
-            description:
-              "Nivel de tono (pitch) de esa palabra en el contorno, del 1 al 10: 1-3 Bajo, 4-6 Medio, 7-10 Alto.",
-          },
-          annotation: {
-            type: Type.STRING,
-            nullable: true,
-            description:
-              'Etiqueta corta para mostrar encima de puntos clave en el gráfico (ej. "Acento inicial", "Acento secundario", "Foco principal", "Caída final", "Subida final"), o null si es una palabra de transición.',
-          },
-        },
-        required: ["word", "ipa", "segments", "pitchLevel", "annotation"],
-      },
-    },
-  },
-  required: [
-    "sentence",
-    "sentenceIpa",
-    "contentWords",
-    "functionWords",
-    "intonationBreakdown",
-    "pitchChartData",
-  ],
-};
-
-const SYSTEM_INSTRUCTION = [
-  "Eres un profesor experto en fonética, fonología y prosodia del inglés americano/estándar (stress-timed rhythm, sentence stress, weak forms e intonation contours).",
-  "Tu trabajo es analizar oraciones en inglés para que un profesor las proyecte en vivo durante su clase a estudiantes hispanohablantes.",
-  "",
-  "Reglas estrictas para el análisis:",
-  "1. Idioma y uso obligatorio del IPA:",
-  "   - Todas las explicaciones pedagógicas, categorías gramaticales y anotaciones deben estar en español claro.",
-  '   - SIEMPRE que des una explicación fonética o describas cómo suena una palabra, sílaba, contracción o reducción, usa exclusivamente el Alfabeto Fonético Internacional (IPA) estándar encerrado entre barras /.../ (con marcas de acento primario ˈ y secundario ˌ, schwa /ə/, etc.). NUNCA uses aproximaciones ortográficas como "som-ba-di", "gona" o "shud-nt-av"; usa siempre IPA real (ej. /ˈsʌmbədi/, /ˈɡʌnə/, /ˈʃʊdn̩təv/, /tə/).',
-  "   - Incluye la transcripción completa en sentenceIpa reflejando el habla conectada natural.",
-  "2. Content Words vs. Function Words:",
-  "   - Content Words: sustantivos, verbos principales, adjetivos, adverbios, palabras interrogativas (wh-words), negaciones y pronombres con foco semántico. Incluye su ipa y explica en roleExplanation por qué recibe acento y qué sílaba lleva ˈ.",
-  "   - Function Words: artículos, preposiciones, pronombres personales átonos, conjunciones y verbos auxiliares. Incluye su ipa reducido en contexto y explica en reductionNote la reducción comparando forma fuerte vs. forma débil en IPA (ej. /tuː/ -> /tə/).",
-  "3. Datos del gráfico por PALABRA (pitchChartData):",
-  "   - NO separes las palabras en múltiples puntos del gráfico. Cada elemento de pitchChartData debe corresponder a UNA PALABRA completa de la oración en orden exacto de izquierda a derecha.",
-  "   - Incluye ipa de cada palabra en su realización contextual.",
-  "   - Dentro de cada palabra, usa segments para dividir internamente la palabra e indicar qué sílaba suena fuerte (isStressed: true, en MAYÚSCULAS) y qué parte suena débil (isStressed: false, en minúsculas):",
-  "   - REGLA ESTRICTA DE NEGRITAS/ACENTO: SOLO las palabras de contenido (contentWords) pueden tener un segmento con isStressed: true (en MAYÚSCULAS). Las palabras de función (functionWords) SIEMPRE deben llevar isStressed: false en todos sus segmentos y escribirse en minúsculas (salvo 'I'), INCLUSO si suben de tono (pitchLevel alto) al final de una pregunta de Sí/No (ej. en 'Are you coming with us?', 'us?' sube a pitchLevel 9 pero mantiene isStressed: false y texto 'us?').",
-  '     * Ejemplo: "Somebody" -> [{"text": "SOME", "isStressed": true}, {"text": "body", "isStressed": false}]',
-  '     * Ejemplo: "shouldn\'t\'ve" -> [{"text": "SHOULD", "isStressed": true}, {"text": "n\'t\'ve", "isStressed": false}]',
-  '     * Ejemplo: "important" -> [{"text": "im", "isStressed": false}, {"text": "POR", "isStressed": true}, {"text": "tant", "isStressed": false}]',
-  '     * Ejemplo: "hurt" -> [{"text": "HURT", "isStressed": true}]',
-  '     * Ejemplo de palabra de función átona ("is", "to", "it", "I"): [{"text": "to", "isStressed": false}] (para "I" átono usa {"text": "I", "isStressed": false}).',
-  "   - Concatenar los text de segments debe reconstruir exactamente la palabra completa.",
-  "4. Reglas obligatorias de Contorno de Entonación (pitchLevel 1-10) e intonationBreakdown:",
-  "   - Escala: 1-3 = Tono Bajo, 4-6 = Tono Medio, 7-10 = Tono Alto.",
-  "   - CLASIFICACIÓN OBLIGATORIA DEL TONO FINAL:",
-  '     a) PREGUNTAS DE SÍ / NO (Yes/No Questions): Toda pregunta cerrada que se responde con "sí" o "no" (por ejemplo, que inicia con auxiliar/modal/be/do/have como "Do you...?", "Are you...?", "Can I...?", "Is it...?", "Did she...?", "Have you...?", "Will they...?", o enunciados con "?" de confirmación como "You\'re sure?"):',
-  "        * SIEMPRE terminan con entonación ASCENDENTE (Rising intonation / Subida final).",
-  "        * En pitchChartData, el tono empieza medio/bajo y SUBE de forma clara e inequívoca hacia la última palabra de la oración, terminando en nivel Alto (pitchLevel 8, 9 o 10, siendo el punto final más alto que la meseta previa).",
-  '        * En la última palabra (o subida final), coloca annotation: "Subida final" y en intonationBreakdown explica explícitamente que las preguntas de Sí/No en inglés terminan con tono ascendente.',
-  '     b) PREGUNTAS WH- (Information Questions con What, Where, When, Why, Who, How) y ORACIONES DECLARATIVAS (afirmativas/negativas):',
-  "        * Terminan con entonación DESCENDENTE (Falling intonation / Caída final): suben al foco nuclear (pitchLevel 7-9) y bajan al final (pitchLevel 1-3 si hay sílabas post-nucleares, o caída tonal explicada en el paso final).",
-  "   - Asegúrate de que pitchChartData y intonationBreakdown coincidan al 100% en la dirección del tono final y en las transcripciones IPA.",
-  "5. Anotaciones (annotation):",
-  '   - Pon etiquetas breves y útiles SOLO en los puntos clave (3 a 4 anotaciones por oración), por ejemplo: "Acento inicial", "Acento secundario", "Foco principal", "Caída final" o "Subida final", y null en las demás palabras.',
-].join("\n");
-
-function normalizeToken(text) {
-  return String(text ?? "")
-    .toLowerCase()
-    .replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, "");
-}
-
-function sanitizeSegments(segments, fallbackWord, forceUnstressed = false) {
-  if (forceUnstressed) {
-    return [{ text: fallbackWord, isStressed: false }];
-  }
+function sanitizeSegments(segments, fallbackWord) {
   if (!Array.isArray(segments) || segments.length === 0) {
     return [{ text: fallbackWord, isStressed: false }];
   }
+  const hasHyphenInWord = fallbackWord.includes("-");
   const cleaned = segments
     .filter((seg) => typeof seg?.text === "string" && seg.text.length > 0)
     .map((seg) => ({
-      text: seg.text,
+      text: hasHyphenInWord ? seg.text : seg.text.replace(/-/g, ""),
       isStressed: Boolean(seg.isStressed),
-    }));
+    }))
+    .filter((seg) => seg.text.length > 0);
 
   return cleaned.length > 0
     ? cleaned
@@ -306,78 +168,249 @@ function sanitizeSegments(segments, fallbackWord, forceUnstressed = false) {
 }
 
 function sanitizeAnalysis(raw, originalSentence) {
-  const clampPitch = (val) => {
-    const num = Number(val);
-    if (!Number.isFinite(num)) return 5;
-    return Math.min(10, Math.max(1, Math.round(num)));
-  };
+  const rawWords = Array.isArray(raw?.words) ? raw.words : [];
 
-  const contentWords = Array.isArray(raw?.contentWords)
-    ? raw.contentWords.map((item) => ({
-        word: String(item?.word ?? "").trim(),
-        ipa: String(item?.ipa ?? "").trim(),
-        pos: String(item?.pos ?? "Palabra de contenido").trim(),
-        roleExplanation: String(item?.roleExplanation ?? "").trim(),
-      }))
-    : [];
+  const wordHighlights = [];
+  const pitchChartData = [];
 
-  const functionWords = Array.isArray(raw?.functionWords)
-    ? raw.functionWords.map((item) => ({
-        word: String(item?.word ?? "").trim(),
-        ipa: String(item?.ipa ?? "").trim(),
-        pos: String(item?.pos ?? "Palabra de función").trim(),
-        reductionNote: String(item?.reductionNote ?? "").trim(),
-      }))
-    : [];
+  for (const item of rawWords) {
+    const word = String(item?.word ?? "").trim();
+    if (!word) continue;
 
-  const contentTokenSet = new Set(
-    contentWords.map((w) => normalizeToken(w.word)).filter(Boolean)
-  );
-  const functionTokenSet = new Set(
-    functionWords.map((w) => normalizeToken(w.word)).filter(Boolean)
-  );
+    const ipa = String(item?.ipa ?? "").trim();
+    const wordSegments = sanitizeSegments(item?.segments, word);
+    const wordHasStress = wordSegments.some((s) => s.isStressed);
+
+    wordHighlights.push({
+      word,
+      ipa,
+      segments: wordSegments,
+    });
+
+    const rawPoints =
+      Array.isArray(item?.pitchPoints) && item.pitchPoints.length > 0
+        ? item.pitchPoints
+        : [
+            {
+              label: word,
+              pitchLevel: 5,
+              isStressed: wordHasStress,
+              annotation: null,
+            },
+          ];
+
+    const isSplitWord = rawPoints.length > 1;
+
+    for (const pt of rawPoints) {
+      const label = String(pt?.label ?? "").trim() || word;
+      const pointStressed = isSplitWord
+        ? Boolean(pt?.isStressed) && wordHasStress
+        : wordHasStress;
+
+      pitchChartData.push({
+        label,
+        word,
+        ipa,
+        isSubPoint: isSplitWord,
+        segments: isSplitWord
+          ? [{ text: label, isStressed: pointStressed }]
+          : wordSegments,
+        wordSegments,
+        pitchLevel: clampPitch(pt?.pitchLevel),
+        annotation:
+          typeof pt?.annotation === "string" && pt.annotation.trim()
+            ? pt.annotation.trim()
+            : null,
+      });
+    }
+  }
 
   return {
     sentence: originalSentence,
-    sentenceIpa:
-      typeof raw?.sentenceIpa === "string" ? raw.sentenceIpa.trim() : "",
-    contentWords,
-    functionWords,
-    intonationBreakdown: Array.isArray(raw?.intonationBreakdown)
-      ? raw.intonationBreakdown.map((step) => ({
-          stepTitle: String(step?.stepTitle ?? "").trim(),
-          highlightText: String(step?.highlightText ?? "").trim(),
-          explanation: String(step?.explanation ?? "").trim(),
-        }))
-      : [],
-    pitchChartData: Array.isArray(raw?.pitchChartData)
-      ? raw.pitchChartData
-          .filter((pt) => typeof pt?.word === "string" && pt.word.trim())
-          .map((pt) => {
-            const word = pt.word.trim();
-            const token = normalizeToken(word);
-            const isOnlyFunctionWord =
-              Boolean(token) &&
-              functionTokenSet.has(token) &&
-              !contentTokenSet.has(token);
-
-            return {
-              word,
-              ipa: String(pt?.ipa ?? "").trim(),
-              segments: sanitizeSegments(
-                pt.segments,
-                word,
-                isOnlyFunctionWord
-              ),
-              pitchLevel: clampPitch(pt.pitchLevel),
-              annotation:
-                typeof pt.annotation === "string" && pt.annotation.trim()
-                  ? pt.annotation.trim()
-                  : null,
-            };
-          })
-      : [],
+    explanation:
+      typeof raw?.explanation === "string" ? raw.explanation.trim() : "",
+    wordHighlights,
+    pitchChartData,
   };
+}
+
+async function runSingleModel(ai, sentence, model, timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeoutId);
+      throw new DOMException("Aborted", "AbortError");
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  try {
+    const config = {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      temperature: 0.2,
+      abortSignal: controller.signal,
+      responseMimeType: "application/json",
+      responseSchema: analysisResponseSchema,
+    };
+
+    if (model === PRIMARY_MODEL) {
+      config.thinkingConfig = { thinkingBudget: 0 };
+    }
+
+    const result = await ai.models.generateContent({
+      model,
+      contents: `Analiza la entonación natural en inglés de:\n\n"${sentence}"`,
+      config,
+    });
+
+    const rawText = result?.text;
+    if (!rawText) {
+      const err = new Error("EMPTY_OR_INVALID_JSON");
+      err.status = 502;
+      throw err;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      const err = new Error("EMPTY_OR_INVALID_JSON");
+      err.status = 502;
+      throw err;
+    }
+
+    const sanitized = sanitizeAnalysis(parsed, sentence);
+    if (sanitized.pitchChartData.length === 0) {
+      const err = new Error("EMPTY_OR_INVALID_JSON");
+      err.status = 502;
+      throw err;
+    }
+
+    return { analysis: sanitized, modelUsed: model };
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+async function runHedgedWave1(ai, sentence) {
+  const waveController = new AbortController();
+  const primaryPromise = runSingleModel(
+    ai,
+    sentence,
+    PRIMARY_MODEL,
+    7500,
+    waveController.signal
+  );
+
+  let hedgeTimer;
+
+  try {
+    const raceFirst = await Promise.race([
+      primaryPromise.then(
+        (res) => ({ kind: "SUCCESS", res }),
+        (err) => ({ kind: "PRIMARY_ERR", err })
+      ),
+      new Promise((resolve) => {
+        hedgeTimer = setTimeout(() => resolve({ kind: "HEDGE_TIMEOUT" }), 2000);
+      }),
+    ]);
+
+    clearTimeout(hedgeTimer);
+
+    if (raceFirst.kind === "SUCCESS") {
+      waveController.abort();
+      return raceFirst.res;
+    }
+
+    if (raceFirst.kind === "PRIMARY_ERR") {
+      if (!isRetryableModelError(raceFirst.err)) {
+        waveController.abort();
+        throw raceFirst.err;
+      }
+      // Primary failed fast (e.g. 503): run hedge model immediately without waiting
+      return await runSingleModel(
+        ai,
+        sentence,
+        HEDGE_MODEL,
+        7500,
+        waveController.signal
+      );
+    }
+
+    // 2.6s elapsed and primary is still running: race primary + hedge in parallel
+    const hedgePromise = runSingleModel(
+      ai,
+      sentence,
+      HEDGE_MODEL,
+      7500,
+      waveController.signal
+    );
+
+    const winner = await Promise.any([primaryPromise, hedgePromise]);
+    waveController.abort();
+    return winner;
+  } catch (err) {
+    clearTimeout(hedgeTimer);
+    waveController.abort();
+    if (err instanceof AggregateError && err.errors?.length) {
+      const nonRetryable = err.errors.find((e) => !isRetryableModelError(e));
+      throw nonRetryable || err.errors[err.errors.length - 1];
+    }
+    throw err;
+  }
+}
+
+async function runParallelBackups(ai, sentence) {
+  const controller = new AbortController();
+  const attempts = BACKUP_MODELS.map((model, idx) =>
+    runSingleModel(
+      ai,
+      sentence,
+      model,
+      idx === 0 ? 9000 : 12000,
+      controller.signal
+    )
+  );
+
+  try {
+    const winner = await Promise.any(attempts);
+    controller.abort();
+    return winner;
+  } catch (err) {
+    controller.abort();
+    if (err instanceof AggregateError && err.errors?.length) {
+      const nonRetryable = err.errors.find((e) => !isRetryableModelError(e));
+      throw nonRetryable || err.errors[err.errors.length - 1];
+    }
+    throw err;
+  }
+}
+
+async function generateReliableAnalysis(ai, sentence) {
+  try {
+    return await runHedgedWave1(ai, sentence);
+  } catch (err1) {
+    console.warn("Wave 1 fallback:", err1?.status || err1?.name || err1?.message);
+    if (!isRetryableModelError(err1)) {
+      throw err1;
+    }
+  }
+
+  try {
+    return await runParallelBackups(ai, sentence);
+  } catch (err2) {
+    console.warn("Wave 2 fallback:", err2?.status || err2?.name || err2?.message);
+    if (!isRetryableModelError(err2)) {
+      throw err2;
+    }
+  }
+
+  await sleep(300);
+  return await runSingleModel(ai, sentence, PRIMARY_MODEL, 10000);
 }
 
 export async function POST(request) {
@@ -431,46 +464,10 @@ export async function POST(request) {
 
     const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
 
-    const { response, modelUsed } = await generateWithFallback(ai, sentence);
+    const { analysis, modelUsed } = await generateReliableAnalysis(ai, sentence);
     console.info(`Análisis completado usando modelo: ${modelUsed}`);
 
-    const rawText = response?.text;
-    if (!rawText) {
-      return NextResponse.json(
-        {
-          error:
-            "Gemini no devolvió contenido en la respuesta. Inténtalo de nuevo.",
-        },
-        { status: 502 }
-      );
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      return NextResponse.json(
-        {
-          error:
-            "No se pudo interpretar la respuesta estructurada del modelo. Inténtalo de nuevo.",
-        },
-        { status: 502 }
-      );
-    }
-
-    const sanitized = sanitizeAnalysis(parsed, sentence);
-
-    if (sanitized.pitchChartData.length === 0) {
-      return NextResponse.json(
-        {
-          error:
-            "El análisis no generó palabras válidas para el gráfico. Intenta reformular la oración.",
-        },
-        { status: 502 }
-      );
-    }
-
-    return NextResponse.json(sanitized, { status: 200 });
+    return NextResponse.json(analysis, { status: 200 });
   } catch (err) {
     console.error("Error en /api/analyze:", err);
 
@@ -494,7 +491,11 @@ export async function POST(request) {
       );
     }
 
-    if (status === 429 || lowerMsg.includes("quota") || lowerMsg.includes("resource_exhausted")) {
+    if (
+      status === 429 ||
+      lowerMsg.includes("quota") ||
+      lowerMsg.includes("resource_exhausted")
+    ) {
       return NextResponse.json(
         {
           error:
